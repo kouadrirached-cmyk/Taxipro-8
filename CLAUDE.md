@@ -427,6 +427,50 @@ C'est antérieur et ça tient au volume — l'archivage des vieux quarts est le 
 5. Paiement par abonnement via Stripe Checkout.
 6. Politique de confidentialité conforme à la Loi 25 (Québec) — **rendue nécessaire par la mesure d'usage (v107)** : il faut y déclarer Google Analytics et le droit de refus.
 
+## Rapprochement Square (v134)
+Amin encaisse les cartes avec **Square**, et a demandé de « fusionner » TaxiPro avec son compte.
+
+**UNE CONNEXION DIRECTE EST IMPOSSIBLE — mesuré, ne pas réessayer.** Le 5 décembre 2026, un
+préflight CORS sur `https://connect.squareup.com/v2/payments` depuis l'origine de GitHub Pages
+répond **405, sans aucun en-tête `Access-Control-*`** : le navigateur bloque l'appel. La doc
+Square le confirme — « The Payments API is the backend component » — et la clé d'accès « can be
+used to impersonate the account owner », donc elle n'a rien à faire dans une page publique. Les
+webhooks exigent une adresse HTTPS publique qui répond. TaxiPro n'a pas de serveur : **l'import
+de fichier est la seule voie**. La version automatique demanderait une fonction Firebase, donc
+la console (fermée à Amin) et le forfait payant.
+
+**Ce que ça règle** : le montant `card` d'un quart est **saisi par le chauffeur** et rien ne le
+vérifie — `calcEcart()` le prend pour argent comptant. Le relevé Square dit ce qui a vraiment
+été encaissé.
+
+**Réglages → « 💳 Relevé Square »** (patron seulement) : il dépose le CSV, choisit les colonnes
+(devinées, corrigibles), et l'app compare **jour par jour** ce que Square a encaissé avec la
+somme des `card` déclarés.
+- **Aucune colonne de l'export n'est documentée par Square** — d'où les listes déroulantes.
+  Ne pas coder en dur des noms de colonnes.
+- `_sqDeviner()` parcourt les **mots dans l'ordre de préférence**, pas les colonnes dans l'ordre
+  du fichier : « Total Collected » doit l'emporter sur « Gross Sales », qui arrive plus tôt dans
+  l'export mais **exclut le pourboire** — or `card` l'inclut (voir le commentaire de `calcEcart`).
+- **Dates ambigues** (`02/12`) : une liste déroulante Jour/Mois ou Mois/Jour, jamais un choix
+  silencieux. Une date mal lue ferait accuser un chauffeur à tort. `_sqDate()` ne passe JAMAIS
+  par `toISOString()` (règle v119).
+- **UN SEUL compte Square pour les trois voitures** : Square ne sait pas qui a encaissé, donc la
+  comparaison est **par journée**, pas par chauffeur, et l'app le dit. Pour aller au chauffeur
+  près, chaque chauffeur doit avoir son **code à 4 chiffres** Square (Personnel → Équipe) : un
+  code *personnel* permet de « suivre les ventes par membre d'équipe », un code *partagé* non.
+  Le module lit alors une colonne « employé » si elle existe.
+- **RIEN N'EST ENREGISTRÉ** : le relevé est lu en mémoire, comparé, affiché, puis oublié. Il ne
+  touche ni `C`, ni `S`, ni `EX`, ni Firestore — quelques milliers de lignes feraient exploser le
+  document de config (1 Mo **et** 40 000 entrées d'index). Ne jamais « sauvegarder le relevé ».
+- Chemin d'export (aide Square Canada, article 5145) : tableau de bord → **Commandes et
+  paiements → Transactions → Exporter**.
+
+43 contrôles (`test-square.js`, logique pure sans navigateur) : découpage CSV avec guillemets,
+séparateurs `,` et `;`, BOM et CRLF ; montants `$1,234.56`, `1 234,56 $`, espace insécable,
+parenthèses de remboursement, tiret ; dates ISO, jour>12, mois>12, ambiguës dans les deux sens ;
+choix des colonnes en anglais et en français ; et le rapprochement, y compris les quarts hors
+période et les lignes sans date.
+
 ## Photos et pièces jointes (v112)
 - **NE JAMAIS mettre d'image dans `C`, `S` ou `EX`.** Ces trois objets partent chacun en UN document Firestore, plafonné à 1 Mo : deux photos suffisent à bloquer la synchronisation de toute la flotte.
 - Les photos de factures vivent dans **IndexedDB** (base `txpro_factures`), compressées à 1400 px / JPEG 0,68 (~150 Ko). Seuls les renseignements légers (date, fournisseur, montant, lien vers la dépense) vont dans `C.factures`.

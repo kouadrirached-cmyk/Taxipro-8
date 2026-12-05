@@ -1479,6 +1479,13 @@ body{
         <div style="font-size:11px;color:var(--m2);margin-bottom:10px;line-height:1.6;">Les <b style="color:var(--gold)">30 derniers</b> quarts/dépenses supprimés restent récupérables ici en 1 clic (sur cet appareil).</div>
         <div id="trashList"></div>
       </div>
+      <!-- 💳 Rapprochement Square : le montant « carte » est DÉCLARÉ par le
+           chauffeur et personne ne le vérifie. Le relevé Square dit ce qui a
+           vraiment été encaissé. Lecture seule : rien n'est enregistré. -->
+      <div class="card" style="border-color:rgba(57,211,83,.3);">
+        <div class="ctit"><span><span class="ci">💳</span>Relevé Square — vérifier les montants « carte »</span></div>
+        <div id="squareContent"></div>
+      </div>
       <div class="card" style="border-color:rgba(96,165,250,.3);">
         <div class="ctit"><span><span class="ci">🧰</span>Outils professionnels</span></div>
         <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
@@ -9027,6 +9034,7 @@ function renderSet(){
   renderVerifQuarts();
   renderMesure();
   renderAnnuaire();
+  renderSquare();
   // Corbeille
   renderTrash();
   // Verrouillage auto
@@ -9910,6 +9918,284 @@ function flotteStatut(f){
   if(silence!==null&&silence>=30)return {cle:'inactif',lbl:'💤 Rien depuis '+silence+' j',col:'var(--m2)',silence:silence};
   if(fin)return {cle:'essai',lbl:'🎁 Essai — '+jours+' j restants',col:'var(--gold)',jours:jours};
   return {cle:'actif',lbl:'✅ Active',col:'var(--grn)'};
+}
+
+// ═══════════════════════════════════════════════════════════════════
+// 💳 RELEVÉ SQUARE — vérifier ce que les chauffeurs déclarent
+// ═══════════════════════════════════════════════════════════════════
+// Le montant « carte » d'un quart est SAISI PAR LE CHAUFFEUR, et rien ne
+// le contrôle : calcEcart() le prend pour argent comptant. Square, lui,
+// sait ce qui a vraiment été encaissé.
+//
+// POURQUOI UN FICHIER ET PAS UNE CONNEXION DIRECTE — mesuré le 5 décembre
+// 2026 : l'API de Square répond 405 au préflight CORS et n'envoie AUCUN
+// en-tête Access-Control-*. Un navigateur ne PEUT pas l'appeler. Leur
+// doc le confirme — « The Payments API is the backend component » — et la
+// clé d'accès « can be used to impersonate the account owner », donc elle
+// n'a rien à faire dans une page publique. TaxiPro n'ayant pas de
+// serveur, l'import de fichier est la seule voie sûre.
+//
+// RIEN N'EST ENREGISTRÉ : le relevé est lu en mémoire, comparé, affiché,
+// puis oublié. Il ne touche ni C, ni S, ni EX, ni Firestore — quelques
+// milliers de lignes feraient exploser le document de config (1 Mo ET
+// 40 000 entrées d'index, voir plus haut dans ce fichier).
+var _sqLignes=null,_sqEntetes=null,_sqNom='',_sqJJMM=true;
+var _sqMap={date:-1,montant:-1,qui:-1};
+
+// Découpage CSV complet : guillemets, séparateurs à l'intérieur, guillemets
+// doublés, fins de ligne Windows, BOM. Le séparateur est deviné.
+function _csvParse(txt){
+  txt=String(txt||'').replace(/^﻿/,'').replace(/\r\n?/g,'\n');
+  var prem=txt.split('\n')[0]||'';
+  var sep=((prem.match(/;/g)||[]).length>(prem.match(/,/g)||[]).length)?';':',';
+  var out=[],champ='',ligne=[],dansGuillemets=false,i;
+  for(i=0;i<txt.length;i++){
+    var c=txt.charAt(i);
+    if(dansGuillemets){
+      if(c==='"'){ if(txt.charAt(i+1)==='"'){champ+='"';i++;} else dansGuillemets=false; }
+      else champ+=c;
+    }else{
+      if(c==='"')dansGuillemets=true;
+      else if(c===sep){ligne.push(champ);champ='';}
+      else if(c==='\n'){ligne.push(champ);champ='';out.push(ligne);ligne=[];}
+      else champ+=c;
+    }
+  }
+  if(champ!==''||ligne.length){ligne.push(champ);out.push(ligne);}
+  return out.filter(function(l){return l.join('').trim()!=='';});
+}
+
+// Un montant tel que Square l'écrit : « $1,234.56 », « 1 234,56 $ »,
+// « (12.00) » pour un remboursement, « - » pour rien.
+function _sqMontant(v){
+  var t=String(v==null?'':v).replace(/ | /g,' ').trim();
+  if(!t||t==='-')return 0;
+  var neg=/^\(.*\)$/.test(t)||t.indexOf('-')===0;
+  t=t.replace(/[^0-9.,]/g,'');
+  if(!t)return 0;
+  var dp=t.lastIndexOf('.'),vp=t.lastIndexOf(',');
+  if(dp>=0&&vp>=0){ // le DERNIER séparateur est le décimal
+    if(vp>dp)t=t.replace(/\./g,'').replace(',','.');
+    else t=t.replace(/,/g,'');
+  }else if(vp>=0){
+    t=(/,\d{1,2}$/.test(t))?t.replace(/\./g,'').replace(',','.'):t.replace(/,/g,'');
+  }
+  var n=parseFloat(t);
+  if(!isFinite(n))return 0;
+  return neg?-Math.abs(n):n;
+}
+
+// Une date de cellule → « AAAA-MM-JJ » en heure LOCALE.
+// JAMAIS toISOString() : il rendrait la veille ou le lendemain (v119).
+function _sqDate(v){
+  var t=String(v==null?'':v).trim();
+  if(!t)return '';
+  var iso=t.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if(iso)return iso[1]+'-'+iso[2]+'-'+iso[3];
+  var sl=t.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})/);
+  if(sl){
+    var a=parseInt(sl[1],10),b=parseInt(sl[2],10),an=parseInt(sl[3],10);
+    if(an<100)an+=2000;
+    var j,m;
+    if(a>12){j=a;m=b;}            // sans ambiguïté
+    else if(b>12){m=a;j=b;}       // sans ambiguïté
+    else if(_sqJJMM){j=a;m=b;}    // ambigu : c'est le réglage qui tranche
+    else {m=a;j=b;}
+    return an+'-'+String(m).padStart(2,'0')+'-'+String(j).padStart(2,'0');
+  }
+  return '';
+}
+
+// Deviner les colonnes à partir des en-têtes, en anglais comme en français.
+function _sqDeviner(ent){
+  var bas=ent.map(function(x){return String(x||'').toLowerCase().trim();});
+  // On parcourt les MOTS dans l'ordre de préférence, pas les colonnes dans
+  // l'ordre du fichier : « Total Collected » doit l'emporter sur « Gross
+  // Sales », qui arrive plus tôt dans l'export mais EXCLUT le pourboire —
+  // or le chauffeur déclare ce qu'il a encaissé, pourboire compris.
+  var trouve=function(mots,exclure){
+    for(var k=0;k<mots.length;k++){
+      for(var i=0;i<bas.length;i++){
+        var h=bas[i];
+        if(exclure&&exclure.some(function(x){return h.indexOf(x)>=0;}))continue;
+        if(h.indexOf(mots[k])>=0)return i;
+      }
+    }
+    return -1;
+  };
+  return {
+    date:trouve(['date','jour']),
+    // le TOTAL encaissé, pourboire compris : c'est ce que le chauffeur
+    // déclare dans « carte ». On évite net/frais/remboursement.
+    montant:(function(){
+      var i=trouve(['total collected','montant total','total encaiss','gross sales','ventes brutes'],
+        ['fee','frais','refund','rembours','net','discount','rabais','tax','taxe']);
+      if(i<0)i=trouve(['total','montant','amount'],
+        ['fee','frais','refund','rembours','net','discount','rabais','tax','taxe']);
+      return i;
+    })(),
+    qui:trouve(['team member','membre','employee','employé','employe','staff','personnel'])
+  };
+}
+
+function squareFichier(input){
+  var f=input&&input.files&&input.files[0];
+  if(!f)return;
+  _sqNom=f.name||'relevé';
+  var fr=new FileReader();
+  fr.onerror=function(){ alert('❌ Impossible de lire ce fichier.'); };
+  fr.onload=function(){
+    try{
+      var l=_csvParse(fr.result);
+      if(l.length<2){ alert('❌ Ce fichier ne contient aucune ligne de transaction.'); return; }
+      _sqEntetes=l[0]; _sqLignes=l.slice(1);
+      _sqMap=_sqDeviner(_sqEntetes);
+      renderSquare();
+    }catch(e){ alert('❌ Lecture impossible : '+((e&&e.message)||e)); }
+  };
+  fr.readAsText(f);
+}
+function squareMap(quoi,idx){ _sqMap[quoi]=parseInt(idx,10); renderSquare(); }
+function squareJJMM(v){ _sqJJMM=(String(v)==='1'); renderSquare(); }
+function squareOublier(){ _sqLignes=null;_sqEntetes=null;_sqNom='';renderSquare(); }
+
+// Le rapprochement : par jour, et par chauffeur quand le relevé nomme
+// l'employé. Avec UN SEUL compte Square pour trois voitures, Square ne
+// sait pas qui a encaissé : sans colonne « membre d'équipe », on ne peut
+// comparer que les TOTAUX du jour. Le dire au lieu d'accuser quelqu'un.
+function squareComparer(){
+  if(!_sqLignes||_sqMap.date<0||_sqMap.montant<0)return null;
+  var parJour={},parQui={},ignorees=0,nb=0,total=0;
+  _sqLignes.forEach(function(l){
+    var d=_sqDate(l[_sqMap.date]);
+    if(!d){ignorees++;return;}
+    var m=_sqMontant(l[_sqMap.montant]);
+    nb++; total+=m;
+    parJour[d]=(parJour[d]||0)+m;
+    if(_sqMap.qui>=0){
+      var q=String(l[_sqMap.qui]||'').trim();
+      if(q){ if(!parQui[d])parQui[d]={}; parQui[d][q]=(parQui[d][q]||0)+m; }
+    }
+  });
+  // Ce que les chauffeurs ont déclaré en « carte », jour par jour.
+  var decl={},declQui={};
+  getArr().forEach(function(s){
+    if(!s||!s.date)return;
+    if(!parJour.hasOwnProperty(s.date))return;   // hors période du relevé
+    decl[s.date]=(decl[s.date]||0)+pf(s.card);
+    if(!declQui[s.date])declQui[s.date]={};
+    var n=s.driver||'?';
+    declQui[s.date][n]=(declQui[s.date][n]||0)+pf(s.card);
+  });
+  var jours=Object.keys(parJour).sort().reverse().map(function(d){
+    var sq=Math.round(parJour[d]*100)/100, de=Math.round((decl[d]||0)*100)/100;
+    return {jour:d,square:sq,declare:de,ecart:Math.round((de-sq)*100)/100,
+      qui:parQui[d]||null,declQui:declQui[d]||{}};
+  });
+  return {jours:jours,nb:nb,ignorees:ignorees,
+    total:Math.round(total*100)/100,
+    totalDecl:Math.round(jours.reduce(function(a,x){return a+x.declare;},0)*100)/100};
+}
+
+function renderSquare(){
+  var el=document.getElementById('squareContent');
+  if(!el)return;
+  if(typeof U==='undefined'||!U||U.role!=='owner'){el.innerHTML='';return;}
+  var h='';
+  if(!_sqLignes){
+    h+='<div style="font-size:11px;color:var(--m2);line-height:1.7;margin-bottom:10px;">'
+      +'Le montant <b style="color:var(--gold)">« carte »</b> d\'un quart est tapé par le chauffeur — '
+      +'rien ne le vérifie. Dépose ici ton relevé Square et l\'app te dira, jour par jour, '
+      +'si ce qu\'ils déclarent correspond à ce que Square a vraiment encaissé.'
+      +'<br><br><b style="color:var(--m3);">Où le trouver :</b> tableau de bord Square → '
+      +'<b>Commandes et paiements</b> → <b>Transactions</b> → <b>Exporter</b>.'
+      +'<br><br>🔒 Le fichier <b>reste sur ce téléphone</b> : rien n\'est envoyé, rien n\'est enregistré.'
+      +'</div>'
+      +'<label class="btn bsuc bsm" style="display:block;text-align:center;padding:12px;cursor:pointer;">'
+      +'📂 Choisir le relevé Square (.csv)'
+      +'<input type="file" accept=".csv,text/csv" onchange="squareFichier(this)" style="display:none;">'
+      +'</label>';
+    el.innerHTML=h; return;
+  }
+  var opts=function(sel){
+    var o='<option value="-1">— choisir —</option>';
+    _sqEntetes.forEach(function(e,i){
+      o+='<option value="'+i+'"'+(i===sel?' selected':'')+'>'+_cmpEsc(String(e).slice(0,40))+'</option>';
+    });
+    return o;
+  };
+  h+='<div style="font-size:11px;color:var(--m2);margin-bottom:9px;">📄 <b style="color:var(--m3);">'
+    +_cmpEsc(_sqNom)+'</b> — '+_sqLignes.length+' ligne(s)</div>'
+    +'<div class="fsm"><label>Colonne de la DATE</label><div class="sw">'
+    +'<select onchange="squareMap(\'date\',this.value)">'+opts(_sqMap.date)+'</select></div></div>'
+    +'<div class="fsm"><label>Colonne du MONTANT encaissé (pourboire compris)</label><div class="sw">'
+    +'<select onchange="squareMap(\'montant\',this.value)">'+opts(_sqMap.montant)+'</select></div></div>'
+    +'<div class="fsm"><label>Colonne de l\'EMPLOYÉ (si elle existe)</label><div class="sw">'
+    +'<select onchange="squareMap(\'qui\',this.value)">'+opts(_sqMap.qui)+'</select></div></div>';
+
+  var r=squareComparer();
+  // Dates à chiffres ambigus (01/02) : c'est à lui de trancher, une erreur
+  // ici accuserait un chauffeur à tort.
+  var ambigu=_sqMap.date>=0&&_sqLignes.some(function(l){
+    return /^(\d{1,2})[\/\-](\d{1,2})[\/\-]/.test(String(l[_sqMap.date]||'').trim())
+      &&parseInt(String(l[_sqMap.date]).split(/[\/\-]/)[0],10)<=12;
+  });
+  if(ambigu){
+    h+='<div class="fsm"><label>Ordre des dates dans le fichier</label><div class="sw">'
+      +'<select onchange="squareJJMM(this.value)">'
+      +'<option value="1"'+(_sqJJMM?' selected':'')+'>Jour / Mois (02/12 = 2 décembre)</option>'
+      +'<option value="0"'+(!_sqJJMM?' selected':'')+'>Mois / Jour (02/12 = 12 février)</option>'
+      +'</select></div><div style="font-size:10px;color:var(--m2);margin-top:4px;">'
+      +'Vérifie ce réglage : une date mal lue ferait accuser un chauffeur à tort.</div></div>';
+  }
+
+  if(!r){
+    h+='<div style="font-size:11px;color:var(--gold);margin-top:8px;">'
+      +'Choisis au moins la colonne de la date et celle du montant.</div>';
+  }else{
+    var ec=Math.round((r.totalDecl-r.total)*100)/100;
+    h+='<div style="background:rgba(0,0,0,.3);border-radius:10px;padding:11px;margin-top:10px;">'
+      +'<div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:5px;">'
+      +'<span style="color:var(--m2);">Square a encaissé</span>'
+      +'<b style="color:var(--m3);">'+fmQc(r.total)+'</b></div>'
+      +'<div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:5px;">'
+      +'<span style="color:var(--m2);">Déclaré par les chauffeurs</span>'
+      +'<b style="color:var(--m3);">'+fmQc(r.totalDecl)+'</b></div>'
+      +'<div style="display:flex;justify-content:space-between;font-size:13px;border-top:1px solid var(--brd);padding-top:6px;">'
+      +'<b style="color:var(--m2);">Écart</b>'
+      +'<b style="color:'+(Math.abs(ec)<0.005?'var(--grn)':'var(--red)')+';">'+fmQc(ec)+'</b></div>'
+      +(r.ignorees?'<div style="font-size:10px;color:var(--gold);margin-top:6px;">⚠️ '
+        +r.ignorees+' ligne(s) sans date lisible, ignorées.</div>':'')
+      +'</div>';
+    if(_sqMap.qui<0){
+      h+='<div style="font-size:10px;color:var(--m2);line-height:1.6;margin-top:8px;">'
+        +'ℹ️ Ton relevé ne nomme pas l\'employé, donc la comparaison se fait par <b>journée</b>, '
+        +'pas par chauffeur. Pour aller au chauffeur près : donne à chacun son <b>code à 4 chiffres</b> '
+        +'dans Square (Personnel → Équipe). Square suit alors les ventes par personne, et tu peux '
+        +'filtrer l\'export par employé.</div>';
+    }
+    h+='<div style="margin-top:10px;max-height:340px;overflow-y:auto;">';
+    r.jours.forEach(function(j){
+      var ok=Math.abs(j.ecart)<0.005;
+      h+='<div style="border-bottom:1px solid var(--brd);padding:8px 0;">'
+        +'<div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;">'
+        +'<b style="font-size:12px;color:var(--m3);">'+j.jour+'</b>'
+        +'<span style="font-size:12px;font-weight:900;color:'+(ok?'var(--grn)':'var(--red)')+';">'
+        +(ok?'✓ concorde':fmQc(j.ecart))+'</span></div>'
+        +'<div style="font-size:10px;color:var(--m2);margin-top:2px;">Square '
+        +fmQc(j.square)+' · déclaré '+fmQc(j.declare)+'</div>';
+      if(!ok){
+        var noms=Object.keys(j.declQui);
+        if(noms.length)h+='<div style="font-size:10px;color:var(--m2);margin-top:3px;">A roulé : '
+          +noms.map(function(n){return _cmpEsc(n)+' ('+fmQc(j.declQui[n])+')';}).join(' · ')+'</div>';
+      }
+      h+='</div>';
+    });
+    h+='</div>';
+  }
+  h+='<button class="btn bsec bsm" style="width:100%;padding:10px;margin-top:10px;" '
+    +'onclick="squareOublier()">✕ Fermer le relevé</button>';
+  el.innerHTML=h;
 }
 
 // ── La console de l'annuaire, dans Réglages, flotte principale seulement ──
@@ -15060,7 +15346,7 @@ function renderClean(){
 </script>
 <script>
 // ═══ VERSION ═══
-var APP_VERSION = '2026-10-29-v133-PLUS-FLUIDE-SANS-MULTI-PROPRIETAIRE';
+var APP_VERSION = '2026-12-05-v134-RELEVE-SQUARE';
 // RECHARGER SANS RIEN PERDRE.
 // Règle du projet : jamais de location.reload() avant la fin des
 // écritures Firebase. Ce bouton rechargeait 300 ms après l'appui, quoi
