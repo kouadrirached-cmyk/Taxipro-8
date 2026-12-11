@@ -342,6 +342,41 @@ toutes les 30 s : l'app figeait par à-coups. Le verdict est désormais **gardé
 **Reste lourd, non corrigé** : le tableau de bord (~1 à 2 s sur son téléphone) et la trésorerie.
 C'est antérieur et ça tient au volume — l'archivage des vieux quarts est le levier.
 
+8. **UN COMPTE DÉSACTIVÉ NE PEUT PLUS ENTRER (v135)** — `doLogin()` ne vérifiait que le mot de
+   passe. `initLogin()` retirait bien le chauffeur inactif de la liste déroulante, mais c'était
+   **cacher la porte, pas la fermer** : qui connaissait l'identifiant entrait encore. Or
+   « Inactif » (`togDrv`) est exactement ce sur quoi le patron compte quand un chauffeur quitte
+   la flotte — demandé le 11 décembre 2026 : « je l'ai partagé avec plusieurs chauffeurs,
+   maintenant ils ne sont pas avec moi ». `doLogin()` refuse donc `active===false`, sauf pour
+   `role==='owner'` (togDrv refuse déjà de désactiver le patron ; on ne prend pas le risque de
+   l'enfermer dehors). Message : « Ce compte a été désactivé. Demande à ton patron. »
+
+### CHANGER L'ADRESSE DE L'APP NE PROTÈGE RIEN
+Amin a demandé un « nouveau lien » pour que d'anciens chauffeurs perdent l'accès. **Ça ne marche
+pas, et il faut le lui redire plutôt que de le faire** : son nom d'utilisateur est DANS l'adresse
+(`kouadrirached-cmyk.github.io/...`), donc qui a l'ancien lien retrouve le nouveau en listant ses
+dépôts publics. En prime, renommer casserait l'app installée sur le téléphone de ses chauffeurs
+ACTUELS, qui devraient tous recevoir la nouvelle adresse.
+
+Ce qui protège réellement, dans l'ordre :
+1. **Désactiver le chauffeur parti** (Équipe → le chauffeur → Inactif) — v135 le bloque vraiment.
+2. **Verrouiller la flotte** (Réglages) : `members.locked=true`, aucun nouveau téléphone ne peut
+   rejoindre le cloud.
+3. Changer son mot de passe, si on veut une ceinture de plus.
+
+**Ce qu'on ne peut PAS reprendre** : la copie locale déjà sur son téléphone (`localStorage`), qui
+n'est pas effaçable à distance. Et tant que son appareil figure dans `members.uids`, il peut
+encore LIRE le cloud — le retirer suppose de l'identifier via `members.etats[uid]` (balise v125),
+pas de purger à l'aveugle (voir plus haut).
+
+**Un changement de domaine change l'ORIGINE** : `localStorage` est lié à
+`kouadrirached-cmyk.github.io`. Passer à un domaine personnalisé repart donc d'un stockage vide
+sur chaque téléphone — les données redescendent de Firestore, mais ce n'est pas instantané et il
+faut le dire avant, pas après.
+
+14 contrôles (`test-compte-desactive.js`), dont la tentative de contournement : un identifiant
+injecté de force dans la liste déroulante est refusé quand même.
+
 ### Les paies versées (`C.payes`)
 - Clé : `"AAAA-MM-JJ|Nom du chauffeur"`, où la date est le **lundi** de la semaine, en heure LOCALE (`_wkKeyDe`). Ne pas fabriquer cette clé avec `toISOString()` : au Québec les deux coïncident, mais pas dans un fuseau à l'est de Greenwich — ce qui compte pour la revente du produit.
 - La clé contient le NOM : renommer un chauffeur doit passer par `renommerChauffeur()`, qui déplace aussi les clés `C.payes` (et les suffixes `_deductCash` / `_essCash`).
