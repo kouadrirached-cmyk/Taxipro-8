@@ -2991,6 +2991,19 @@ async function doLogin(){
   }
   const id=gv('lu'),pass=gv('lp');
   const drv=C.drivers.find(d=>d.id===id);
+  // UN COMPTE DÉSACTIVÉ NE DOIT PAS POUVOIR ENTRER (v135).
+  // initLogin() se contentait de le retirer de la liste déroulante :
+  // c'était cacher la porte, pas la fermer. Le mot de passe seul
+  // suffisait encore. Or c'est sur « Inactif » que le patron compte
+  // pour couper l'accès d'un chauffeur qui a quitté la flotte — il
+  // faut donc que ce soit vrai, pas seulement apparent.
+  // Le patron n'est jamais concerné : togDrv() refuse déjà de le
+  // désactiver, et on ne prend pas le risque de l'enfermer dehors.
+  if(drv && drv.role!=='owner' && drv.active===false){
+    errEl.textContent='Ce compte a été désactivé. Demande à ton patron.';
+    errEl.style.display='block';
+    return;
+  }
   let ok=false;
   if(drv){
     if(drv.pwh){
@@ -15346,7 +15359,7 @@ function renderClean(){
 </script>
 <script>
 // ═══ VERSION ═══
-var APP_VERSION = '2026-12-05-v134-RELEVE-SQUARE';
+var APP_VERSION = '2026-12-11-v135-COMPTE-DESACTIVE-BLOQUE';
 // RECHARGER SANS RIEN PERDRE.
 // Règle du projet : jamais de location.reload() avant la fin des
 // écritures Firebase. Ce bouton rechargeait 300 ms après l'appui, quoi
