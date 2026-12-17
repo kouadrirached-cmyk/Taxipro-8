@@ -506,6 +506,47 @@ parenthèses de remboursement, tiret ; dates ISO, jour>12, mois>12, ambiguës da
 choix des colonnes en anglais et en français ; et le rapprochement, y compris les quarts hors
 période et les lignes sans date.
 
+## Profit NET par voiture (v136)
+Amin a demandé « qu'est-ce que tu vois comme analyses d'après mes revenus ». Le trou le plus
+coûteux : **« 🚗 Profit par véhicule » (Statistiques) ne montre que le BRUT** —
+`calcOwnerProfit(s)`, c'est-à-dire la part du patron moins l'essence, et **rien d'autre**. Les
+pneus, le garage, l'assurance saisis dans 💸 Dépenses ne sont jamais rattachés à la voiture qui
+les a coûtés : ils ne vivent que dans un total global. **Une voiture peut donc arriver première
+au classement tout en mangeant sa marge au garage, et aucun écran ne le dit.**
+
+`profitNetParVoiture(jours)` descend jusqu'au net, voiture par voiture :
+part patron − dépenses saisies SUR cette voiture − sa part des dépenses « Général » (au prorata
+de ses quarts) − location et assurance au prorata du temps. Carte « 💰 Profit NET par voiture »
+en bas de 📈 Statistiques, avec 30 j / 90 j / 12 mois / Tout.
+
+**LE PIÈGE À NE PAS RÉINTRODUIRE : le double comptage.** `Location` et `Assurance` sont deux
+**catégories de dépense** (ligne ~7591) ET deux postes de `C.fixedCosts` utilisés par
+`fixedCostsMo()`. Ajouter les deux ferait sortir l'argent deux fois et rendrait le net faux.
+D'où la règle : si une dépense de catégorie `Location` ou `Assurance` existe **sur la période**,
+l'app n'ajoute AUCUN coût fixe et le dit ; sinon elle les estime d'après les réglages et le dit
+aussi. Le texte sous le tableau précise toujours laquelle des deux voies a été prise.
+
+Autres points tenus, chacun couvert par un test :
+- **L'essence est déjà retirée** par `calcOwnerProfit` : ne jamais la soustraire une 2ᵉ fois.
+- **Une voiture avec une facture mais aucun quart apparaît quand même**, en négatif — c'est
+  précisément le cas qu'on cherche à voir ; elle n'existerait pas si on partait des quarts seuls.
+- **Une voiture inactive ne se fait pas facturer de location** (`actif[k]===true`).
+- Clé de rapprochement : `s.vehicle` et `e.vehicle` s'écrivent **tous les deux**
+  `(model||'Prius')+' '+num`. Ne pas changer l'un sans l'autre.
+- `kmf−kmd` est ignoré hors de `]0, 2000[` : un compteur ressaisi de travers donnait un $/km absurde.
+- Réservé au patron (`U.role==='owner'`), en plus du filtre `OWNER_ONLY` de `goPage`.
+
+**À LA DEMANDE UNIQUEMENT** — jamais depuis un rendu, un `catch` ou une boucle (règle de
+fluidité v133). La carte repliée ne calcule rien ; tout part du bouton. Mesuré à son volume
+(655 quarts, 400 dépenses) : **1,3 ms sur 30 jours, 3,1 ms sur « Tout »** ici, soit ~9 à 22 ms
+sur son Android.
+
+65 contrôles : `test-net-par-voiture.js` (47, le calcul) et `test-net-affichage.js` (18,
+l'affichage — ni `NaN` ni `undefined`, balises équilibrées, nom de véhicule piégé échappé,
+chauffeur qui ne voit aucun montant). Les deux extraient les VRAIES fonctions d'`index.html`
+par comptage d'accolades, donc le test suit le code. Réserve de l'outil : ce découpage se perd
+sur une fonction d'une ligne contenant une regex à apostrophe (`_cmpEsc`), prise ligne à ligne.
+
 ## Photos et pièces jointes (v112)
 - **NE JAMAIS mettre d'image dans `C`, `S` ou `EX`.** Ces trois objets partent chacun en UN document Firestore, plafonné à 1 Mo : deux photos suffisent à bloquer la synchronisation de toute la flotte.
 - Les photos de factures vivent dans **IndexedDB** (base `txpro_factures`), compressées à 1400 px / JPEG 0,68 (~150 Ko). Seuls les renseignements légers (date, fournisseur, montant, lien vers la dépense) vont dans `C.factures`.

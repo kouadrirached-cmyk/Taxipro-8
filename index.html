@@ -4906,7 +4906,192 @@ function renderStats(){
     +Object.entries(byYr).sort((a,b)=>b[0]-a[0]).map(([yr,d])=>'<tr><td>'+yr+'</td><td>'+d.n+'</td><td style="color:var(--gold);font-weight:700">'+fm(d.rec)+'</td><td style="color:var(--grn);font-weight:700">'+fm(d.profit)+'</td></tr>').join('')
     +'</table></div>';
 
+  html+=netVehCarteHTML();
+
   c.innerHTML=html;
+}
+
+// ═══════════════════════════════════════════════
+// 💰 PROFIT NET PAR VOITURE (v136)
+//
+// « Profit par véhicule », plus haut, montre le profit BRUT : la part du
+// patron, essence déduite, et rien d'autre. Les pneus, le garage, les
+// réparations saisis dans 💸 Dépenses ne sont JAMAIS retirés de la voiture
+// qui les a coûtés — ils ne vivent que dans un total global. Une voiture
+// peut donc paraître la plus rentable de la flotte tout en mangeant sa
+// marge au garage, et rien à l'écran ne le dit.
+//
+// Ici on descend jusqu'au net, voiture par voiture :
+//   part patron (essence déjà dedans)
+//   − les dépenses saisies SUR cette voiture
+//   − sa part des dépenses « Général », au prorata de ses quarts
+//   − location + assurance au prorata du temps, SEULEMENT si elles ne
+//     sont pas déjà saisies en dépense (sinon elles compteraient deux fois)
+//
+// À LA DEMANDE UNIQUEMENT : ce calcul parcourt tous les quarts et toutes
+// les dépenses. Ne jamais l'appeler depuis un rendu, un catch ou une
+// boucle — voir la règle de fluidité (v133) dans CLAUDE.md.
+// ═══════════════════════════════════════════════
+var NETVEH_PERIODES=[{j:30,lbl:'30 jours'},{j:90,lbl:'90 jours'},{j:365,lbl:'12 mois'},{j:0,lbl:'Tout'}];
+
+function _netVehCle(v){return ((v&&v.model)||'Prius')+' '+((v&&v.num)||'');}
+
+function profitNetParVoiture(jours){
+  var arr=getArr().filter(function(s){return s&&dateValide(s.date);});
+  var exps=getExpArr().filter(function(e){return e&&dateValide(e.date);});
+  var sFin=ymdLocal(new Date()),sDeb;
+  if(jours>0){
+    var d=new Date();d.setHours(0,0,0,0);d.setDate(d.getDate()-(jours-1));
+    sDeb=ymdLocal(d);
+  }else{
+    var tous=arr.map(function(s){return s.date;})
+      .concat(exps.map(function(e){return e.date;})).sort();
+    sDeb=tous.length?tous[0]:sFin;
+  }
+  arr=arr.filter(function(s){return s.date>=sDeb&&s.date<=sFin;});
+  exps=exps.filter(function(e){return e.date>=sDeb&&e.date<=sFin;});
+
+  var nbJours=Math.max(1,Math.round((parseLocalDate(sFin)-parseLocalDate(sDeb))/86400000)+1);
+  var mois=nbJours/30.44;
+
+  var actif={};
+  ((typeof C!=='undefined'&&C&&C.vehicles)||[]).forEach(function(v){
+    actif[_netVehCle(v)]=(v.active!==false);
+  });
+
+  var par={};
+  function entree(k){
+    if(!par[k])par[k]={veh:k,quarts:0,recette:0,brut:0,essence:0,courses:0,km:0,
+                       direct:0,nDirect:0,general:0,fixe:0,net:0,parQuart:0,parKm:null};
+    return par[k];
+  }
+  arr.forEach(function(s){
+    var e=entree(s.vehicle||'(sans véhicule)');
+    e.quarts++;
+    e.recette+=pf(s.recette);
+    e.brut+=calcOwnerProfit(s);
+    e.essence+=pf(s.essence);
+    e.courses+=pi(s.courses);
+    var k=pf(s.kmf)-pf(s.kmd);
+    if(k>0&&k<2000)e.km+=k;   // un compteur ressaisi de travers donnerait un km absurde
+  });
+
+  // Une dépense qui porte un véhicule lui est imputée ; les autres vont
+  // dans un pot commun, réparti ensuite au prorata des quarts. Une voiture
+  // qui n'a aucun quart mais une facture entre quand même dans la liste :
+  // c'est précisément le cas qu'on cherche à voir.
+  var pot=0,potN=0,aLocAss=false;
+  exps.forEach(function(x){
+    var cat=String(x.category||'');
+    if(cat==='Location'||cat==='Assurance')aLocAss=true;
+    var v=String(x.vehicle||'');
+    if(!v||v==='Général'){pot+=pf(x.amount);potN++;return;}
+    var e=entree(v);e.direct+=pf(x.amount);e.nDirect++;
+  });
+
+  // Coûts fixes qui n'apparaissent nulle part en dépense (la location par
+  // voiture et la part d'assurance). On ne les ajoute QUE s'il n'a rien
+  // saisi dans ces deux catégories sur la période : sinon on compterait
+  // deux fois la même sortie d'argent, et le net serait faux.
+  var fc=fixedCostsMo();
+  var fixeParMois=aLocAss?0:(pf(fc.parVoiture)+pf(fc.insurance)/Math.max(1,pi(fc.n)||1));
+  if(!aLocAss)pot+=pf(fc.other)*mois;   // « autre » coût fixe : charge de flotte
+
+  var totQ=0;Object.keys(par).forEach(function(k){totQ+=par[k].quarts;});
+  var n=Object.keys(par).length||1;
+  Object.keys(par).forEach(function(k){
+    var e=par[k];
+    e.general=totQ>0?pot*(e.quarts/totQ):pot/n;
+    e.fixe=(actif[k]===true)?fixeParMois*mois:0;
+    e.net=e.brut-e.direct-e.general-e.fixe;
+    e.parQuart=e.quarts?e.net/e.quarts:0;
+    e.parKm=e.km>0?e.net/e.km:null;
+  });
+
+  var liste=Object.keys(par).map(function(k){return par[k];})
+    .sort(function(a,b){return b.net-a.net;});
+
+  return {deb:sDeb,fin:sFin,jours:nbJours,mois:mois,liste:liste,
+          pot:pot,potN:potN,fixeParMois:fixeParMois,locAssSaisie:aLocAss,quarts:totQ,
+          net:liste.reduce(function(a,e){return a+e.net;},0),
+          brut:liste.reduce(function(a,e){return a+e.brut;},0)};
+}
+
+// La carte repliée : juste les boutons, aucun calcul tant qu'on n'appuie pas.
+function netVehCarteHTML(){
+  var btns=NETVEH_PERIODES.map(function(p){
+    return '<button class="btn bsec bsm" style="flex:1;min-width:72px;" onclick="renderProfitNetVeh('+p.j+')">'+p.lbl+'</button>';
+  }).join('');
+  return '<div style="background:linear-gradient(160deg,rgba(14,22,45,.95),rgba(8,12,28,.95));border:1.5px solid rgba(57,211,83,.35);border-radius:18px;padding:16px;margin-bottom:16px;box-shadow:0 4px 20px rgba(0,0,0,.3);">'
+    +'<div style="font-size:15px;font-weight:900;color:var(--grn);margin-bottom:5px;">💰 Profit NET par voiture</div>'
+    +'<div style="font-size:10px;color:var(--m2);line-height:1.6;margin-bottom:12px;">Le « Profit par véhicule » plus haut ne retire ni le garage, ni les pneus, ni l\'assurance. Ici, oui. Choisis une période :</div>'
+    +'<div style="display:flex;gap:6px;flex-wrap:wrap;">'+btns+'</div>'
+    +'<div id="netVehBody" style="margin-top:14px;"></div></div>';
+}
+
+function renderProfitNetVeh(jours){
+  var el=document.getElementById('netVehBody');
+  if(!el)return;
+  // Le net de la flotte est une donnée de patron : un chauffeur ne doit
+  // jamais la voir, même si la page lui était ouverte par erreur.
+  if(!U||U.role!=='owner'){
+    el.innerHTML='<div style="color:var(--m2);font-size:11px;">Réservé au propriétaire.</div>';return;
+  }
+  var r;
+  try{ r=profitNetParVoiture(jours); }
+  catch(e){
+    el.innerHTML='<div style="color:#f87171;font-size:11px;">Calcul impossible : '
+      +_cmpEsc((e&&e.message)||e)+'</div>';
+    return;
+  }
+  function ligne(lbl,val,col){
+    return '<div style="display:flex;justify-content:space-between;gap:10px;font-size:11px;margin-bottom:4px;">'
+      +'<span style="color:var(--m2);">'+lbl+'</span>'
+      +'<span style="color:'+col+';font-weight:700;white-space:nowrap;">'+val+'</span></div>';
+  }
+  var h='<div style="font-size:10px;color:var(--m2);margin-bottom:10px;">Du '+r.deb+' au '+r.fin
+    +' · '+r.jours+' jours · '+r.quarts+' quarts</div>';
+
+  if(!r.liste.length){
+    el.innerHTML=h+'<div style="color:var(--m2);font-size:11px;">Aucun quart ni dépense sur cette période.</div>';
+    return;
+  }
+
+  var pire=r.liste[r.liste.length-1];
+  if(pire&&pire.net<0){
+    h+='<div style="background:rgba(248,113,113,.12);border:1px solid rgba(248,113,113,.4);border-radius:12px;padding:11px;margin-bottom:12px;font-size:11px;color:#fca5a5;line-height:1.6;">'
+      +'⚠️ <b>'+_cmpEsc(pire.veh)+'</b> te coûte <b>'+fm(Math.abs(pire.net))
+      +'</b> de plus qu\'elle ne rapporte sur cette période.</div>';
+  }
+
+  r.liste.forEach(function(e){
+    var pos=e.net>=0, col=pos?'#39d353':'#f87171';
+    h+='<div style="border:1.5px solid '+col+'44;border-radius:14px;padding:12px;margin-bottom:10px;background:rgba(255,255,255,.02);">';
+    h+='<div style="display:flex;justify-content:space-between;align-items:baseline;gap:10px;margin-bottom:9px;">'
+      +'<span style="font-size:14px;font-weight:900;color:#fff;">'+(pos?'🚗 ':'⚠️ ')+_cmpEsc(e.veh)+'</span>'
+      +'<span style="font-size:17px;font-weight:900;color:'+col+';white-space:nowrap;">'+fm(e.net)+'</span></div>';
+    h+=ligne('👑 Part patron (essence déduite)','+'+fm(e.brut),'#ddd');
+    if(e.direct)h+=ligne('🔧 Dépenses de cette voiture ('+e.nDirect+')','−'+fm(e.direct),'#f87171');
+    if(e.general)h+=ligne('📦 Part des dépenses « Général »','−'+fm(e.general),'#fb923c');
+    if(e.fixe)h+=ligne('🏷️ Location + assurance (prorata)','−'+fm(e.fixe),'#fb923c');
+    h+='<div style="border-top:1px solid rgba(255,255,255,.08);margin-top:8px;padding-top:7px;display:flex;justify-content:space-between;gap:8px;font-size:10px;color:var(--m2);">'
+      +'<span>'+e.quarts+' quarts</span>'
+      +'<span>'+(e.quarts?fm(e.parQuart)+'/quart':'aucun quart roulé')+'</span>'
+      +(e.parKm!==null?'<span>'+fm(e.parKm)+'/km</span>':'')
+      +'</div></div>';
+  });
+
+  h+='<div style="display:flex;justify-content:space-between;font-size:13px;font-weight:900;padding:10px 2px 0;border-top:1px solid rgba(255,255,255,.12);">'
+    +'<span style="color:#fff;">TOTAL NET</span>'
+    +'<span style="color:'+(r.net>=0?'#39d353':'#f87171')+';">'+fm(r.net)+'</span></div>';
+  h+='<div style="font-size:9px;color:var(--m2);line-height:1.6;margin-top:10px;">'
+    +(r.locAssSaisie
+      ? 'Location et assurance : déjà dans tes dépenses saisies, donc pas ajoutées en plus — sinon elles compteraient deux fois.'
+      : 'Location et assurance : rien de saisi dans ces catégories sur la période, donc estimées d\'après ⚙️ Réglages → coûts fixes ('
+        +fm(r.fixeParMois)+'/mois par voiture).')
+    +' Les dépenses « Général » ('+fm(r.pot)+' sur '+r.potN+' saisies) sont réparties au prorata des quarts de chaque voiture.</div>';
+
+  el.innerHTML=h;
 }
 
 // ═══ ANALYSE & RENTABILITÉ ═══
@@ -15359,7 +15544,7 @@ function renderClean(){
 </script>
 <script>
 // ═══ VERSION ═══
-var APP_VERSION = '2026-12-11-v135-COMPTE-DESACTIVE-BLOQUE';
+var APP_VERSION = '2026-12-17-v136-PROFIT-NET-PAR-VOITURE';
 // RECHARGER SANS RIEN PERDRE.
 // Règle du projet : jamais de location.reload() avant la fin des
 // écritures Firebase. Ce bouton rechargeait 300 ms après l'appui, quoi
